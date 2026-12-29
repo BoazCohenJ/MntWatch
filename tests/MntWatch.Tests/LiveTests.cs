@@ -27,7 +27,7 @@ public class LiveTests : IDisposable
     {
         try
         {
-            foreach (string f in Directory.GetFiles(_folder)) File.SetAttributes(f, FileAttributes.Normal);
+            foreach (string f in Directory.GetFiles(_folder, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.Normal);
             Directory.Delete(_folder, true);
         }
         catch (IOException)
@@ -135,6 +135,75 @@ public class LiveTests : IDisposable
         if (replaced) File.Replace(Win("new"), Win("big file"), null);
         Thread.Sleep(500);
         Assert.Equal(newLength + " b", SelfTest.MappedInDistro(_distro, linux + "/big file"));
+    }
+
+    /// <summary>
+    /// Runs a script as a normal user. Issue #3 came back twice because tests ran as root, the user the helper has too.
+    /// </summary>
+    private string RunAsUser(string script)
+    {
+        File.WriteAllText(Win("script.sh"), script.Replace("\r\n", "\n") + "\n");
+        using var bridge = Bridge.Start(_distro);
+        string path = Drvfs.ToLinux(Drvfs.FindDrive(bridge.DrvfsMounts, _folder), Win("script.sh"));
+        string output = Run($"u=$(awk -F: '$3 >= 1000 && $3 < 60000 {{ print $1; exit }}' /etc/passwd); [ -n \"$u\" ] || {{ adduser -D mwtest || useradd -m mwtest; u=mwtest; }} 2> /dev/null; " +
+                            $"cp '{path}' /tmp/mw-script; chmod 755 /tmp/mw-script; su \"$u\" -c 'sh /tmp/mw-script' 2>&1");
+        return output;
+    }
+
+    // 9p kept using the old name for a file renamed in Linux, for every user but root.
+    [Fact]
+    public void FilesRenamedInLinuxOpenForNormalUsers()
+    {
+        if (_distro == null) return;
+        using var session = Watch(out string linux);
+        string output = RunAsUser($"cd '{linux}'; for i in 1 2 3 4 5 6 7 8; do echo hi > f$i.tmp; mv f$i.tmp f$i; mkdir -p d$i/s; echo hi > d$i/s/x; mv d$i e$i; done\n" +
+                                  "sleep 2; for i in 1 2 3 4 5 6 7 8; do cat f$i e$i/s/x; done | grep -c hi");
+        Assert.EndsWith("16", output);
+    }
+
+    // Every git command renames a lock file, always with the same name, while the last change is being nudged.
+    [Fact]
+    public void GitWorksForNormalUsersWhileItsFilesChange()
+    {
+        if (_distro == null || Run("command -v git") == "") return;
+        Directory.CreateDirectory(Win(@"known\.git\refs"));
+        Directory.CreateDirectory(Win(@"known\.git\objects"));
+        File.WriteAllText(Win(@"known\.git\HEAD"), "ref: refs/heads/main\n");
+        using var session = Watch(out string linux);
+        string output = RunAsUser($"cd '{linux}'; export HOME=/tmp GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a\n" +
+                                  "g() { git -c safe.directory='*' \"$@\"; }; g init -q made\n" +
+                                  "for r in known made; do cd $r; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo $i > f; g add f; g commit -qm $i; g branch b$i; done; g fsck --no-dangling --no-progress; cd ..; done\n" +
+                                  "for r in known made; do g -C $r rev-list --count HEAD; done");
+        Assert.Equal("12\n12", output);
+    }
+
+    [Fact]
+    public void GitFoldersFollowTheirRepositories()
+    {
+        if (_distro == null) return;
+        void Repo(string name)
+        {
+            Directory.CreateDirectory(Win(name + @"\.git"));
+            File.WriteAllText(Win(name + @"\.git\HEAD"), "x");
+        }
+        string Mounts(string linux) => Run($"grep -o ' {linux}/[^ ]*' /proc/mounts | sed 's|.*{linux}/||' | sort | tr '\\n' ' '");
+        Repo("a b");
+        using (var session = Watch(out string linux))
+        {
+            Assert.True(Until(() => Mounts(linux) == "a\\040b/.git", 5), Mounts(linux));
+            Repo("new");
+            Assert.True(Until(() => Mounts(linux) == "a\\040b/.git new/.git", 5), Mounts(linux));
+            Directory.Move(Win("new"), Win("moved"));
+            Assert.True(Until(() => Mounts(linux) == "a\\040b/.git moved/.git", 5), Mounts(linux));
+            File.WriteAllText(Win(@"moved\.git\HEAD"), "from windows");
+            Assert.Equal("from windows", Run($"cat '{linux}/moved/.git/HEAD'"));
+            Run($"mv '{linux}/moved' '{linux}/again'");
+            Assert.True(Until(() => Mounts(linux) == "a\\040b/.git again/.git", 5), Mounts(linux));
+            Assert.Equal("from windows", Run($"cat '{linux}/again/.git/HEAD'"));
+            Directory.Delete(Win("again"), true);
+            Assert.True(Until(() => Mounts(linux) == "a\\040b/.git", 5), Mounts(linux));
+        }
+        Assert.Equal("0", Run($"grep -c '{Path.GetFileName(_folder)}\\|mntwatch' /proc/mounts"));
     }
 
     [Fact]

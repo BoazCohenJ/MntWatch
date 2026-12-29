@@ -30,6 +30,8 @@ public class NamespaceTests
         string folder = Path.Combine(Path.GetTempPath(), "MntWatch-nstest-" + Guid.NewGuid().ToString("N").Substring(0, 8));
         Directory.CreateDirectory(folder);
         File.WriteAllText(Path.Combine(folder, "a.txt"), "one");
+        Directory.CreateDirectory(Path.Combine(folder, @"repo\.git"));
+        File.WriteAllText(Path.Combine(folder, @"repo\.git\HEAD"), "x");
         folder = Paths.Resolve(folder);
 
         // Stand-in for WSL's elevated side: a private mount namespace, made before MntWatch mounts anything, holding
@@ -63,6 +65,13 @@ public class NamespaceTests
             Assert.Null(bridge.Mount(target, folder, Drvfs.OvermountOptions(drive)));
             Assert.True(nsSeen.Wait(10000), "The helper never reported the other namespace.");
             lock (counts) Assert.DoesNotContain(-1, counts); // nsenter must be available in the test distro.
+            bridge.GitFolders(target, new[] { target + "/repo/.git" });
+            bridge.LinuxSize(target); // Answers once the helper is done with that.
+            using (var mounts = Bridge.StartScript(distro, $"nsenter -t {pid} -m -- grep -c ' {target}/repo/.git ' /proc/mounts\n", out var mountsIn))
+            {
+                mountsIn.Close();
+                Assert.Equal("1", mounts.StandardOutput.ReadToEnd().Trim());
+            }
 
             // A watcher inside the other namespace, the way bun or vite would run in an elevated terminal.
             using var watcher = Bridge.StartScript(distro,

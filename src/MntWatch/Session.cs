@@ -238,6 +238,9 @@ internal sealed class Session : IDisposable
             Set(folder, FolderState.Error, "mount failed: " + error);
             return;
         }
+        List<string> git;
+        lock (folder.Lock) git = folder.Planner?.TakeGit();
+        if (git?.Count > 0) bridge.GitFolders(target, git);
         // No sweep needed here: a fresh mount has nothing cached yet, so nothing on it can be stale.
         Set(folder, FolderState.Active, $"-> {target}");
         Say($"Watching {path} -> {target} ({bridge.Distro}). Restart Linux programs that were already running in it.");
@@ -253,7 +256,8 @@ internal sealed class Session : IDisposable
         lock (folder.Lock)
         {
             folder.LinuxPath = target;
-            folder.Planner = new Planner(path, target, Stamp);
+            folder.Planner = new Planner(path, target, Stamp, FindGit);
+            folder.Planner.FindGit();
             folder.Busy = true;
             folder.HeldTimer = new Timer(_ =>
             {
@@ -334,6 +338,40 @@ internal sealed class Session : IDisposable
         }
     }
 
+    /// <summary>
+    /// The .git folders at or below a folder, the nearest first. Skips node_modules and stops after a second, because a
+    /// whole drive can take minutes. A repository this misses is found once something in its .git changes, and until
+    /// then there's nothing new in it that Linux could miss.
+    /// </summary>
+    internal static List<string> FindGit(string folder)
+    {
+        var found = new List<string>();
+        var todo = new Queue<DirectoryInfo>();
+        todo.Enqueue(new DirectoryInfo(folder));
+        var time = Stopwatch.StartNew();
+        while (todo.Count > 0 && time.ElapsedMilliseconds < 1000)
+        {
+            var dir = todo.Dequeue();
+            if (dir.Name.Equals(".git", StringComparison.OrdinalIgnoreCase))
+            {
+                // git writes HEAD early on; Planner hears of the folder again then.
+                if (File.Exists(Path.Combine(dir.FullName, "HEAD"))) found.Add(dir.FullName);
+                continue;
+            }
+            if (dir.Name.Equals("node_modules", StringComparison.OrdinalIgnoreCase)) continue;
+            try
+            {
+                foreach (var d in dir.EnumerateDirectories())
+                    if ((d.Attributes & FileAttributes.ReparsePoint) == 0) todo.Enqueue(d);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                // Deleted meanwhile, or not ours to read.
+            }
+        }
+        return found;
+    }
+
     private void OnEvent(WatchedFolder folder, ChangeKind kind, string path, string oldPath)
     {
         lock (folder.Lock)
@@ -342,7 +380,8 @@ internal sealed class Session : IDisposable
             int before = folder.Planner.Pending;
             folder.Planner.Add(kind, path, oldPath);
             // Only the first change of a batch starts the clock, so a steady stream can't keep putting it off.
-            if (before == 0) Schedule(folder, FlushDelayMs);
+            if (folder.Planner.GitChanged) Schedule(folder, 0);
+            else if (before == 0) Schedule(folder, FlushDelayMs);
         }
     }
 
@@ -353,16 +392,19 @@ internal sealed class Session : IDisposable
         List<string> paths, gone;
         bool sweep;
         string root;
+        List<string> git = null;
         lock (folder.Lock)
         {
             if (folder.Planner == null || folder.Busy || folder.Planner.Pending == 0) return;
             folder.Busy = true;
             sweep = folder.Planner.NeedsSweep;
             root = folder.Planner.LinuxRoot;
+            if (folder.Planner.GitChanged) git = folder.Planner.TakeGit();
             (paths, gone) = folder.Planner.Take();
         }
         long seq = bridge.NextSeq();
         lock (_inFlight) _inFlight[seq] = (folder, Stopwatch.GetTimestamp());
+        if (git != null) bridge.GitFolders(root, git);
         // A sweep covers every path there is, so what was queued goes with it.
         if (sweep) bridge.Sweep(root, seq);
         else bridge.Nudge(root, paths, gone, seq);

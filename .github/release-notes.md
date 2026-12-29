@@ -1,15 +1,13 @@
-**Please update: with earlier versions, git in WSL could commit old content.**
+**Please update: with earlier versions, git in WSL could break or leave changes out of a commit.**
 
-Fixed in 1.0.4:
+Fixed in 1.0.5 ([#3](https://github.com/BoazCohenJ/MntWatch/issues/3)):
 
-- After you edited a file over 32 KB in Windows, Linux programs that memory-map files kept getting the old content, or zeros where the file had grown. Git does this, so in WSL it could say there was nothing to commit, or stage the old content. Files on disk were never wrong.
-- In repos with many branches, a branch fetched or made in Windows could stay invisible to git in WSL until MntWatch was paused ([#3](https://github.com/BoazCohenJ/MntWatch/issues/3)).
+- With 1.0.3 and 1.0.4, files renamed in Linux stopped opening for normal users ("No such file or directory"). Git does this all the time, so it showed up as `fatal: bad object`.
+- With all earlier versions, git in WSL could fail at random (`index file corrupt`, an empty-looking repo) or miss changes, because MntWatch refreshed git's files while git was replacing them. `.git` folders now stay on WSL's own mount, so git works there as it does without MntWatch.
 
-The self-test now checks this too.
+To check a repo you used in WSL: update, open a new shell and run `rm .git/index && git reset` in it. This doesn't touch your files, it only unstages what you had staged. Then `git status` lists what git missed, and `git log` shows if a commit is missing. `git reflog` still has those.
 
-To check a repo you had in a watched folder: update, open a new shell and run `rm .git/index && git reset` in it, then `git status` lists anything git had missed. This doesn't touch your files, it only unstages what you had staged. `git status` alone and `git fsck` don't show it.
-
-If you come from 1.0.2 or older, 1.0.3 also fixed files being emptied, see [its notes](https://github.com/BoazCohenJ/MntWatch/releases/tag/v1.0.3).
+Known limit: Linux programs that watch `.git` itself don't hear about git commands you run in Windows, the same as without MntWatch.
 
 ---
 

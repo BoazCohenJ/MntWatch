@@ -37,7 +37,8 @@ internal readonly struct FileStamp : IEquatable<FileStamp>
 /// Decides which Linux paths to nudge for each change Windows reports in a watched folder. Kept free of I/O so
 /// it can be unit tested: the caller passes a stamp lookup and collects the batch.
 ///
-/// Every reported path is nudged, including .git and node_modules. While a folder is overmounted, Linux keeps
+/// Every reported path is nudged, including node_modules, except what's inside a .git folder. Those are only kept track
+/// of here: the helper keeps them on WSL's own mount, where Linux always asks Windows (issue #3). While a folder is overmounted, Linux keeps
 /// file attributes cached until they're nudged, so skipping a path would leave its size and mtime stale there.
 /// The one thing that's skipped is a repeat Changed event for a file whose stamp hasn't moved since the last
 /// nudge: Windows often reports one save two or three times, and Linux already has those attributes.
@@ -56,15 +57,20 @@ internal sealed class Planner
     private readonly HashSet<string> _gone = new(StringComparer.Ordinal);
     private readonly HashSet<string> _held = new(StringComparer.Ordinal);
 
-    public Planner(string windowsRoot, string linuxRoot, Func<string, FileStamp?> stamp)
+    private readonly HashSet<string> _git = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Func<string, IEnumerable<string>> _findGit;
+
+    /// <param name="findGit">Lists the .git folders at or below a Windows folder.</param>
+    public Planner(string windowsRoot, string linuxRoot, Func<string, FileStamp?> stamp, Func<string, IEnumerable<string>> findGit = null)
     {
+        _findGit = findGit ?? (_ => Array.Empty<string>());
         _windowsRoot = windowsRoot.TrimEnd('\\');
         _linuxRoot = linuxRoot.TrimEnd('/');
         if (_linuxRoot.Length == 0) _linuxRoot = "/";
         _stamp = stamp;
     }
 
-    public int Pending => _order.Count + _gone.Count + (NeedsSweep ? 1 : 0);
+    public int Pending => _order.Count + _gone.Count + (NeedsSweep ? 1 : 0) + (GitChanged ? 1 : 0);
 
     /// <summary>Files a Linux program is writing. They're left alone until ReleaseHeld queues them again.</summary>
     public int Held => _held.Count;
@@ -87,8 +93,90 @@ internal sealed class Planner
 
     public string LinuxRoot => _linuxRoot;
 
+    /// <summary>The .git folders aren't the ones the helper was last told about.</summary>
+    public bool GitChanged { get; private set; }
+
+    /// <summary>Every .git folder there is now, as Linux paths.</summary>
+    public List<string> TakeGit()
+    {
+        GitChanged = false;
+        var result = new List<string>();
+        foreach (string g in _git)
+            if (Sendable(g) is string linux) result.Add(linux);
+        return result;
+    }
+
+    public void FindGit()
+    {
+        _git.RemoveWhere(g => _stamp(g + "\\HEAD") == null);
+        _git.UnionWith(_findGit(_windowsRoot + "\\"));
+        GitChanged = true;
+    }
+
+    /// <summary>The .git folder a path is or is in, or null.</summary>
+    private string GitFolder(string windowsPath)
+    {
+        if (!windowsPath.StartsWith(_windowsRoot + "\\", StringComparison.OrdinalIgnoreCase)) return null;
+        int at = (windowsPath + "\\").IndexOf("\\.git\\", _windowsRoot.Length, StringComparison.OrdinalIgnoreCase);
+        return at < 0 ? null : windowsPath.Substring(0, at + 5);
+    }
+
+    /// <summary>Keeps _git up to date. Returns true for a path inside a .git folder, which needs nothing else.</summary>
+    private bool TrackGit(string path, bool gone)
+    {
+        string git = GitFolder(path);
+        if (git != null && path.Length > git.Length)
+        {
+            string head = git + "\\HEAD", name = path.Substring(git.Length + 1);
+            if (_git.Contains(git))
+            {
+                // Someone is deleting the repository. Linux can't delete a folder with a mount on it, so take that off
+                // while the rest of the files go.
+                // Git replaces HEAD and config, but never leaves them out.
+                if (gone && (name == "HEAD" || name == "config" || name == "description") && _stamp(path) == null)
+                    GitChanged |= _git.Remove(git);
+            }
+            else if (!gone && _stamp(head) != null)
+            {
+                GitChanged |= _git.Add(git);
+            }
+            return true;
+        }
+        if (gone)
+        {
+            if (_git.RemoveWhere(g => g.Equals(path, StringComparison.OrdinalIgnoreCase) ||
+                                      g.StartsWith(path + "\\", StringComparison.OrdinalIgnoreCase)) > 0) GitChanged = true;
+        }
+        else if (_stamp(path) is FileStamp s && s.Length < 0)
+        {
+            foreach (string g in _findGit(path))
+            {
+                _git.Add(g);
+                // Also when it was known: a folder that came back needs its mount checked.
+                GitChanged = true;
+            }
+        }
+        return false;
+    }
+
     public void Add(ChangeKind kind, string windowsPath, string oldWindowsPath = null)
     {
+        if (kind == ChangeKind.Renamed && oldWindowsPath != null)
+        {
+            bool from = TrackGit(oldWindowsPath, true), to = TrackGit(windowsPath, false);
+            if (from && to) return;
+            if (from) oldWindowsPath = null;
+            if (to)
+            {
+                kind = ChangeKind.Deleted;
+                windowsPath = oldWindowsPath;
+            }
+        }
+        else if (kind == ChangeKind.Changed ? GitFolder(windowsPath) is string g && (TrackGit(g + "\\x", false) || true)
+                                            : TrackGit(windowsPath, kind == ChangeKind.Deleted))
+        {
+            return;
+        }
         switch (kind)
         {
             case ChangeKind.Changed:
@@ -129,6 +217,7 @@ internal sealed class Planner
     {
         NeedsSweep = true;
         _sent.Clear();
+        FindGit();
     }
 
     /// <summary>Returns the queued Linux paths in arrival order, and those Windows deleted or renamed away, and empties the queue.</summary>

@@ -222,6 +222,18 @@ internal sealed class Bridge : IDisposable
         SendRaw(sb.ToString());
     }
 
+    /// <summary>
+    /// Tells the helper every .git folder there is in a mounted folder, as Linux paths. Those stay on WSL's own
+    /// mount without caching, because nudges can't keep up with how git replaces its files (issue #3).
+    /// </summary>
+    public void GitFolders(string target, IEnumerable<string> folders)
+    {
+        var sb = new StringBuilder();
+        foreach (string f in folders) sb.Append("G\t").Append(f).Append('\n');
+        sb.Append("GIT\t").Append(target).Append('\n');
+        SendRaw(sb.ToString());
+    }
+
     public void Sweep(string target, long seq) => Send($"SWEEP\t{target}\t{seq}");
 
     /// <summary>The size Linux currently reports for a path, or -1. Used by the self-test.</summary>

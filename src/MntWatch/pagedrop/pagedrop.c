@@ -8,8 +8,15 @@
 //   2. That mark only moves when a page behind it is dropped. So this loads the end of the file once, and drops
 //      it again. Only the last 64 KB at most is read, however big the file is.
 //
-// Reads paths from stdin (a file, because a long list is shared by several processes), one per line. Prints those that still have cached pages, because a program has them
-// mapped right now; the helper tries these again later. It only ever opens files for reading.
+// It also does the nudge itself, because that takes looking at files as another user (see nudge).
+//
+// Usage: pagedrop nudge <uid> <gid> [uid...]   nudge files in a folder of this owner, then drop their pages. The other
+//                                              users are those that may have renamed files there.
+//        pagedrop meta <uid> <gid> [uid...]    the same for "metadata" mounts, where every file has its own owner
+//        pagedrop pages                        only drop pages
+// Reads paths from stdin (a file, because a long list is shared by several processes), one per line. Prints those that
+// still have cached pages, because a program has them mapped right now; the helper tries these again later. Exits with
+// 3 when a file that is there can't be reached, which takes a remount to repair.
 //
 // With a path as argument it prints that file instead, read through a mapping like git does. The self-test uses that.
 //
@@ -20,7 +27,7 @@ typedef unsigned int u32;
 
 #if defined(__x86_64__)
 enum { WRITE = 1, CLOSE = 3, MMAP = 9, MUNMAP = 11, PREAD = 17, MADVISE = 28, NANOSLEEP = 35, CLONE = 56, EXIT = 60, WAIT4 = 61,
-       FADVISE = 221, OPENAT = 257, STATX = 332, CACHESTAT = 451 };
+       SETFSUID = 122, FADVISE = 221, FCHOWNAT = 260, FCHMODAT = 268, OPENAT = 257, STATX = 332, CACHESTAT = 451 };
 static long sys(long n, long a, long b, long c, long d, long e, long f) {
   register long r10 __asm__("r10") = d;
   register long r8 __asm__("r8") = e;
@@ -32,7 +39,7 @@ static long sys(long n, long a, long b, long c, long d, long e, long f) {
 __asm__(".globl _start\n_start:\n xor %ebp,%ebp\n mov %rsp,%rdi\n call run\n hlt\n");
 #define O_NOFOLLOW 0400000
 #elif defined(__aarch64__)
-enum { OPENAT = 56, CLOSE = 57, WRITE = 64, PREAD = 67, EXIT = 93, NANOSLEEP = 101, MUNMAP = 215, CLONE = 220, MMAP = 222,
+enum { FCHMODAT = 53, FCHOWNAT = 54, OPENAT = 56, CLOSE = 57, WRITE = 64, PREAD = 67, EXIT = 93, NANOSLEEP = 101, SETFSUID = 151, MUNMAP = 215, CLONE = 220, MMAP = 222,
        FADVISE = 223, MADVISE = 233, WAIT4 = 260, STATX = 291, CACHESTAT = 451 };
 static long sys(long n, long a, long b, long c, long d, long e, long f) {
   register long x8 __asm__("x8") = n;
@@ -67,6 +74,68 @@ struct statx {
 };
 
 static char in[65536], path[4100];
+
+static u32 owner, group, others[64];
+static int count, meta, broken;
+
+static long look(const char *p, u32 uid, struct statx *st) {
+  sys(SETFSUID, uid, 0, 0, 0, 0, 0);
+  // AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS
+  long e = sys(STATX, AT_FDCWD, (long)p, 0x100, 0x7ff, (long)st, 0);
+  sys(SETFSUID, 0, 0, 0, 0, 0, 0);
+  return e;
+}
+
+// Marks the attributes Linux has of a file as out of date. An owner and group of -1 change nothing and raise no event,
+// but on a file with setuid or setgid they would clear those.
+static long expire(const char *p, u32 uid, struct statx *st) {
+  if ((st->mode & 0170000) != 0040000 && (st->mode & 06000)) return 0;
+  sys(SETFSUID, uid, 0, 0, 0, 0, 0);
+  long e = sys(FCHOWNAT, AT_FDCWD, (long)p, -1, -1, 0x100, 0);
+  sys(SETFSUID, 0, 0, 0, 0, 0, 0);
+  return e;
+}
+
+// The nudge: a chown to the owner a file already has. That makes the kernel fetch fresh attributes from Windows and
+// tell file watchers.
+//
+// 9p keeps a handle per user for every name it has cached. After a rename in Linux those handles still point at the
+// old name. The kernel only finds out when it refreshes the attributes through such a handle: Windows says there is
+// no such file, and the kernel forgets the name and looks it up again. If root is the first to refresh them, through
+// its own handle, they count as up to date, and the user gets "No such file or directory" for a file that is there
+// (issue #3). So the owner of the folder always looks before root does, and again after the nudge.
+static void nudge(const char *p) {
+  static struct statx st;
+  if (look(p, owner, &st) == -2) {
+    // Gone, or the user's handle is dead and root's isn't.
+    if (look(p, 0, &st) != 0) return;
+    expire(p, 0, &st);
+    if (look(p, owner, &st) == -2) return;
+  }
+  for (int i = 0; i < count; i++) {
+    expire(p, owner, &st);
+    look(p, others[i], &st);
+  }
+  if (meta) {
+    // The owner has to be the one Windows has now, or the nudge would write back an old one. Symlinks are left alone,
+    // since their attributes would be stored on whatever the server resolves.
+    expire(p, owner, &st);
+    if (look(p, owner, &st) != 0 || (st.mode & 0170000) == 0120000) return;
+  }
+  for (int again = 0; again < 2; again++) {
+    long e;
+    // chown clears setuid and setgid.
+    if (meta && (st.mode & 06000)) e = sys(FCHMODAT, AT_FDCWD, (long)p, st.mode & 07777, 0, 0, 0);
+    else e = sys(FCHOWNAT, AT_FDCWD, (long)p, meta ? st.uid : owner, meta ? st.gid : group, 0x100, 0);
+    if (e != -2) break;
+    // Root's handle can be dead just as well.
+    if (again) broken |= look(p, owner, &st) == 0;
+    else if (expire(p, owner, &st) != 0) return;
+  }
+  // Fetching the new size right away keeps the moment short in which a program that just opened the file for appending
+  // could have its idea of the size replaced by an older one.
+  look(p, owner, &st);
+}
 
 static int regular(const char *p, int fd, u64 *size) {
   static struct statx st;
@@ -124,7 +193,7 @@ static int show(const char *p) {
 }
 
 // Handles every line whose number is `mine` modulo `workers`.
-static void work(long mine, long workers) {
+static void work(long mine, long workers, int pages) {
   long n, len = 0, line = 0;
   for (u64 at = 0; (n = sys(PREAD, 0, (long)in, sizeof in, at, 0, 0)) > 0; at += n) {
     for (long i = 0; i < n; i++) {
@@ -135,7 +204,9 @@ static void work(long mine, long workers) {
       }
       if (line++ % workers == mine && len > 0 && len < 4096) {
         path[len] = 0;
-        if (drop(path)) {
+        if (!pages) {
+          nudge(path);
+        } else if (drop(path)) {
           path[len] = '\n';
           sys(WRITE, 1, (long)path, len + 1, 0, 0, 0);
         }
@@ -145,9 +216,28 @@ static void work(long mine, long workers) {
   }
 }
 
+static int is(const char *a, const char *b) {
+  while (*a && *a == *b) a++, b++;
+  return *a == *b;
+}
+
+static u32 number(const char *c) {
+  u32 n = 0;
+  while (*c >= '0' && *c <= '9') n = n * 10 + (*c++ - '0');
+  return n;
+}
+
 // sp points at what the kernel left on the stack: argc, then argv.
 __attribute__((used)) void run(long *sp) {
-  if (sp[0] > 1) sys(EXIT, show((const char *)sp[2]), 0, 0, 0, 0, 0);
+  const char **argv = (const char **)(sp + 1);
+  if (sp[0] == 2 && !is(argv[1], "pages")) sys(EXIT, show(argv[1]), 0, 0, 0, 0, 0);
+  int nudging = sp[0] > 3;
+  if (nudging) {
+    meta = is(argv[1], "meta");
+    owner = number(argv[2]);
+    group = number(argv[3]);
+    for (long a = 4; a < sp[0] && count < 64; a++) others[count++] = number(argv[a]);
+  }
   // Most of the time goes into waiting for Windows, so long lists go faster with several processes.
   long workers = 1, mine = 0;
   if (sys(PREAD, 0, (long)in, 1, 4096, 0, 0) == 1) {
@@ -158,11 +248,17 @@ __attribute__((used)) void run(long *sp) {
         mine = i;
         break;
       }
-      if (child < 0) work(i, workers);
+      if (child < 0) {
+        if (nudging) work(i, workers, 0);
+        work(i, workers, 1);
+      }
     }
   }
-  work(mine, workers);
+  // All nudges first, because dropping pages can take longer.
+  if (nudging) work(mine, workers, 0);
+  work(mine, workers, 1);
+  int status;
   if (mine == 0 && workers > 1)
-    while (sys(WAIT4, -1, 0, 0, 0, 0, 0) > 0) {}
-  sys(EXIT, 0, 0, 0, 0, 0, 0);
+    while (sys(WAIT4, -1, (long)&status, 0, 0, 0, 0) > 0) broken |= status != 0;
+  sys(EXIT, broken ? 3 : 0, 0, 0, 0, 0, 0);
 }

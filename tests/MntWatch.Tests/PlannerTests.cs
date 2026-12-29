@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using MntWatch;
 using Xunit;
 
@@ -7,11 +8,22 @@ namespace MntWatch.Tests;
 public class PlannerTests
 {
     private readonly Dictionary<string, FileStamp> _disk = new(System.StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _repos = new();
     private readonly Planner _p;
 
     public PlannerTests()
     {
-        _p = new Planner(@"C:\dev\app", "/mnt/c/dev/app", path => _disk.TryGetValue(path, out var s) ? s : null);
+        _p = new Planner(@"C:\dev\app", "/mnt/c/dev/app", path => _disk.TryGetValue(path, out var s) ? s : null,
+            folder => _repos.Where(g => g.StartsWith(folder, System.StringComparison.OrdinalIgnoreCase)).ToList());
+    }
+
+    private const string Git = @"C:\dev\app\repo\.git";
+
+    private void Repo(string git)
+    {
+        _repos.Add(git);
+        _disk[git.Substring(0, git.Length - 5)] = _disk[git] = new FileStamp(1, -1, 0x10);
+        Write(git + @"\HEAD", 1, 10);
     }
 
     private void Write(string path, long ticks, long length) => _disk[path] = new FileStamp(ticks, length, 0x20);
@@ -107,12 +119,85 @@ public class PlannerTests
     }
 
     [Fact]
-    public void GitAndNodeModulesAreNotSkipped()
+    public void NodeModulesAreNotSkipped()
     {
-        // Skipping them would leave Linux with stale sizes there, which breaks git when both sides use the repo.
-        _p.Add(ChangeKind.Changed, @"C:\dev\app\.git\index");
         _p.Add(ChangeKind.Changed, @"C:\dev\app\node_modules\x\index.js");
+        Assert.Single(_p.Take().Paths);
+    }
+
+    [Fact]
+    public void NothingInsideAGitFolderIsNudged()
+    {
+        // A nudge between two of git's renames gives Linux the attributes of the wrong file (issue #3).
+        Repo(Git);
+        _p.FindGit();
+        Assert.Equal(new[] { "/mnt/c/dev/app/repo/.git" }, _p.TakeGit());
+        _p.Add(ChangeKind.Created, Git + @"\index.lock");
+        _p.Add(ChangeKind.Changed, Git + @"\index.lock");
+        _p.Add(ChangeKind.Renamed, Git + @"\index", Git + @"\index.lock");
+        _p.Add(ChangeKind.Deleted, Git + @"\MERGE_HEAD");
+        _p.Add(ChangeKind.Changed, Git);
+        Assert.Equal(0, _p.Pending);
+        _p.Add(ChangeKind.Changed, @"C:\dev\app\repo\.gitignore");
+        _p.Add(ChangeKind.Changed, @"C:\dev\app\x.git\a");
         Assert.Equal(2, _p.Take().Paths.Count);
+    }
+
+    [Fact]
+    public void AFileMovedOutOfAGitFolderIsNudged()
+    {
+        _p.Add(ChangeKind.Renamed, @"C:\dev\app\a", Git + @"\a");
+        Assert.Equal(new[] { "/mnt/c/dev/app", "/mnt/c/dev/app/a" }, _p.Take().Paths);
+        _p.Add(ChangeKind.Renamed, Git + @"\a", @"C:\dev\app\a");
+        var (paths, gone) = _p.Take();
+        Assert.Equal(new[] { "/mnt/c/dev/app" }, paths);
+        Assert.Equal(new[] { "/mnt/c/dev/app/a" }, gone);
+    }
+
+    [Fact]
+    public void ANewRepositoryCountsOnceItHasAHead()
+    {
+        _disk[Git] = new FileStamp(1, -1, 0x10);
+        _p.Add(ChangeKind.Created, Git);
+        _p.Add(ChangeKind.Created, Git + @"\config");
+        Assert.False(_p.GitChanged);
+        Repo(Git);
+        _p.Add(ChangeKind.Created, Git + @"\HEAD");
+        Assert.True(_p.GitChanged);
+        Assert.Single(_p.TakeGit());
+    }
+
+    [Theory]
+    [InlineData("HEAD")]
+    [InlineData("config")]
+    [InlineData("description")]
+    public void ARepositoryBeingDeletedIsLetGoButAReplacedFileIsNot(string file)
+    {
+        Repo(Git);
+        _p.FindGit();
+        _p.TakeGit();
+        Write(Git + "\\" + file, 2, 10);
+        _p.Add(ChangeKind.Deleted, Git + "\\" + file); // Replaced: it's there again.
+        Assert.False(_p.GitChanged);
+        _disk.Remove(Git + "\\" + file);
+        _p.Add(ChangeKind.Deleted, Git + "\\" + file);
+        Assert.True(_p.GitChanged);
+        Assert.Empty(_p.TakeGit());
+    }
+
+    [Fact]
+    public void GitFoldersFollowARenamedParent()
+    {
+        Repo(Git);
+        _p.FindGit();
+        _p.TakeGit();
+        _repos.Clear();
+        Repo(@"C:\dev\app\new\.git");
+        _p.Add(ChangeKind.Renamed, @"C:\dev\app\new", @"C:\dev\app\repo");
+        Assert.True(_p.GitChanged);
+        Assert.Equal(new[] { "/mnt/c/dev/app/new/.git" }, _p.TakeGit());
+        _p.Add(ChangeKind.Deleted, @"C:\dev\app\new");
+        Assert.Empty(_p.TakeGit());
     }
 
     [Fact]
@@ -155,7 +240,9 @@ public class PlannerTests
     public void LostEventsAloneCountAsPending()
     {
         _p.LostEvents();
-        Assert.Equal(1, _p.Pending);
+        // The sweep, and the .git folders that are looked for again.
+        Assert.Equal(2, _p.Pending);
+        _p.TakeGit();
         _p.Take();
         Assert.Equal(0, _p.Pending);
     }
