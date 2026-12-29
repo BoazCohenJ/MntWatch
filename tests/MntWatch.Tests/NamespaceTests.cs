@@ -35,11 +35,12 @@ public class NamespaceTests
         // Stand-in for WSL's elevated side: a private mount namespace, made before MntWatch mounts anything, holding
         // a process whose executable is /init like WSL's own. It is sleep, started while sleep is bound over /init;
         // the real /init is then bound back on top so mount -t drvfs (/sbin/mount.drvfs -> /init) still works there.
+        // bash where there is one, because dash (Ubuntu's sh) has no exec -a; busybox's sh has it.
         using var fake = Bridge.StartScript(distro,
             "command -v unshare >/dev/null || { echo NOUNSHARE; exit 0; }\n" +
             "S=$(readlink -f \"$(command -v sleep)\")\n" +
             "exec unshare -m sh -c 'mkdir -p /tmp/mwns; touch /tmp/mwns/realinit; mount --bind /init /tmp/mwns/realinit; " +
-            "mount --bind \"$0\" /init; exec -a sleep /init 120 & p=$!; sleep 0.3; mount --bind /tmp/mwns/realinit /init; " +
+            "mount --bind \"$0\" /init; $(command -v bash || echo sh) -c \"exec -a sleep /init 120\" & p=$!; sleep 0.3; mount --bind /tmp/mwns/realinit /init; " +
             "echo PID $p; cat > /dev/null; kill $p' \"$S\"\n", out var fakeIn);
         string first = fake.StandardOutput.ReadLine() ?? "";
         if (first == "NOUNSHARE") return;
@@ -83,7 +84,7 @@ public class NamespaceTests
                 lock (lines) Assert.Equal("1", lines[0].Trim()); // The overmount reached the other namespace.
 
                 File.WriteAllText(Path.Combine(folder, "a.txt"), "two, longer");
-                bridge.Nudge(new[] { target + "/a.txt" });
+                bridge.Nudge(target, new[] { target + "/a.txt" }, new string[0], bridge.NextSeq());
                 Assert.True(WaitFor(lines, l => l.StartsWith("EV ") && l.Contains("a.txt"), 5),
                     "A watcher in the other namespace didn't hear the Windows edit.");
             }

@@ -28,7 +28,7 @@ public class DrvfsTests
     public void OvermountCopiesOwnershipAndAddsOnlyTheMetadataBit()
     {
         var m = Drvfs.Parse("/mnt/d", UbuntuD);
-        Assert.Equal("rw,noatime,uid=1000,gid=1000,metadata,umask=22,fmask=11,case=off,cache=0x7", Drvfs.OvermountOptions(m));
+        Assert.Equal("rw,noatime,uid=1000,gid=1000,metadata,umask=22,fmask=11,case=off,cache=0x7,directio", Drvfs.OvermountOptions(m));
     }
 
     [Theory]

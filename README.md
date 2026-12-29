@@ -38,7 +38,7 @@ Optional: *Start with Windows* in the same menu, and *WSL distro* if you don't w
 
 The exe isn't code-signed yet, so SmartScreen may show "Windows protected your PC". Click **More info → Run anyway**, or build it yourself (below). Release builds are compiled by [GitHub Actions](.github/workflows/build.yml) from the tagged source and come with a SHA-256 checksum.
 
-**Requirements:** WSL 2 with a current kernel (`wsl --update`; MntWatch tells you if yours is too old to accept the cache flags it needs), and a folder on a local drive that WSL mounts (the usual `/mnt/c`, `/mnt/d`). Any distro works: the helper only needs `sh`, `stat`, `chmod`, `xargs`, `awk` and `mount`, plus `nsenter` to also cover terminals running at the other elevation (see below).
+**Requirements:** WSL 2 with a current kernel (`wsl --update`; MntWatch tells you if yours is too old to accept the cache flags it needs), and a folder on a local drive that WSL mounts (the usual `/mnt/c`, `/mnt/d`). Any distro works: the helper only needs `sh`, `stat`, `chown`, `xargs`, `awk` and `mount`, plus `nsenter` to also cover terminals running at the other elevation (see below).
 
 ## How it works
 
@@ -46,8 +46,8 @@ The bug isn't really about Windows. WSL mounts your drives over 9p with `cache=0
 
 MntWatch does two things for each folder you add:
 
-1. **Overmounts just that folder** inside your distro with the same drvfs settings (owner, permissions, `metadata`, case handling) plus one extra cache bit, `0x2`, which makes the kernel keep one inode per file. With that alone, inotify works for changes made from Linux.
-2. **Forwards Windows changes.** The exe watches the folder with Windows' own change notifications. For every changed path, a helper in the distro writes the file's own mode back to it (`chmod` to the mode it already has). That makes Linux refresh the file's size and timestamps from Windows and raise `IN_ATTRIB`, which watchers report as a change. Nothing changes on the Windows side.
+1. **Overmounts just that folder** inside your distro with the same drvfs settings (owner, permissions, `metadata`, case handling) plus one extra cache bit, `0x2`, which makes the kernel keep one inode per file. With that alone, inotify works for changes made from Linux. File contents skip Linux's write cache (`directio`), so a nudge can't discard data that hasn't reached Windows yet.
+2. **Forwards Windows changes.** The exe watches the folder with Windows' own change notifications. For every changed path, a helper in the distro sets the file's owner to the owner it already has (`chown`). That makes Linux refresh the file's size and timestamps from Windows and raise `IN_ATTRIB`, which watchers report as a change. The file's contents, permissions and read-only flag aren't touched. (On drives mounted with `metadata`, WSL stores that owner with the file, as it does for any `chown`.) When something is deleted or renamed in Windows and Linux still has the old name cached, the helper remounts the folder in place so Linux forgets it.
 
 | Windows change | What Linux watchers see |
 |---|---|
@@ -59,11 +59,15 @@ MntWatch does two things for each folder you add:
 
 **Administrator and normal terminals.** WSL gives programs started from an elevated Windows process their own mount namespace in the same distro, separate from the one normal programs use. A mount made in one isn't seen in the other, so without help a dev server in an administrator terminal would watch the plain `/mnt/c` while MntWatch mounted the folder on the normal side ([issue #2](https://github.com/BoazCohenJ/MntWatch/issues/2)). The helper looks for WSL's other namespace every 1.5 seconds (it shows up when the first program starts on that side), mounts the folders there too with `nsenter`, and sends every nudge to both sides. `nsenter` comes with util-linux on Ubuntu and Debian and with busybox on Alpine. If it's missing, MntWatch logs that programs on the other side can't be bridged.
 
-The helper ([`helper.sh`](src/MntWatch/helper.sh), about 150 lines) runs as root through `wsl.exe --user root`, because mounting needs it. It's sent over stdin each time MntWatch connects, and it unmounts everything it mounted as soon as MntWatch goes away.
+The helper ([`helper.sh`](src/MntWatch/helper.sh), about 300 lines) runs as root through `wsl.exe --user root`, because mounting needs it. It's sent over stdin each time MntWatch connects, and it unmounts everything it mounted as soon as MntWatch goes away.
 
 ## Limits (read these)
 
 - **Linux sees new sizes as soon as MntWatch nudges them, not before.** With the extra cache bit, Linux keeps a file's size and timestamps until it's told to refresh them. MntWatch does that for every change Windows reports, usually 5 to 30 ms after the write. A Linux program that appends to a file in that window can overwrite what Windows just appended. In practice that only matters for two programs, one on each side, writing the same file at the same moment. Avoid that inside a watched folder. Reading files is fine: an `open()` always returns the current content.
+- **Update if you have a version before 1.0.3.** Those could empty files written from Linux on WSL setups that cache writes ([issue #3](https://github.com/BoazCohenJ/MntWatch/issues/3)), rarely lose a line a Linux program appended to an open file, and undo read-only flags set in Windows. Git failing with `unable to resolve reference 'ORIG_HEAD': reference broken` was one symptom. After updating, run `git status` and `git fsck` in repos you had in a watched folder.
+- **A file a Linux program has open for writing isn't refreshed until it's closed**, because a refresh could collide with its writes. If Windows changes that same file meanwhile, Linux watchers hear about it afterwards.
+- **Folders with a comma or semicolon in their path can't be watched.** WSL can't mount them.
+- **Reading big files again can be slower than on the plain mount**, because contents aren't cached in a watched folder.
 - **Deletes show up as a folder change**, not as a delete. Dev servers that rescan on folder changes (Vite, webpack, anything on chokidar or Node's recursive `fs.watch`) handle this.
 - **Folders created from Windows** are picked up by watchers that rescan (Node's `fs.watch`, chokidar). Watchers that only start watching a new subfolder when they get a real `IN_CREATE` (Python watchdog, Rust `notify`/watchfiles, Go fsnotify) won't see files inside a folder created from Windows until they restart. Files in existing folders are fine.
 - **Go tools that ignore `Chmod` events** (some hot-reloaders do) won't react to Windows edits. Check their config for a "chmod"/"attrib" option.
@@ -82,7 +86,7 @@ Polling works, but it costs CPU on big trees, adds a delay, and has to be set up
 That's Microsoft's advice and the fastest setup, and if it works for you, do it. MntWatch is for when the files have to stay on Windows: Windows-only tools, a Windows editor without remote mode, sync folders, backups, or a repo shared with Windows builds.
 
 **Is it safe? It runs a script as root.**
-The script is in this repo and is sent fresh each time. It only runs `mount`/`umount` on the folders you added, `stat` and `chmod` (same mode back, symlinks skipped) on paths Windows reported, and `find` when Windows reports lost events. It never writes file contents and never deletes anything. The overmount is undone when MntWatch exits or is killed. A Linux program sitting *inside* the folder at that moment keeps the detached view until it exits; new shells get the normal mount immediately.
+The script is in this repo and is sent fresh each time. It only runs `mount`/`umount` on the folders you added, `stat` and `chown` (to the owner a file already has) on paths Windows reported, `find` when Windows reports lost events, and `ls` on `/proc` to see which files are being written. It never writes file contents and never deletes anything. The overmount is undone when MntWatch exits or is killed. A Linux program sitting *inside* the folder at that moment keeps the detached view until it exits; new shells get the normal mount immediately.
 
 **Does it work with Vite / webpack / nodemon / Next.js / uvicorn / Django?**
 Node's `fs.watch` (which chokidar, and so Vite, webpack and nodemon, are built on) and Python's watchdog were tested and get every edit. The specific dev servers weren't tested one by one yet. If yours doesn't reload, run the self-test and open an issue with its output.
@@ -91,7 +95,7 @@ Node's `fs.watch` (which chokidar, and so Vite, webpack and nodemon, are built o
 No. Since 1.0.2 MntWatch bridges both sides, so either combination works. Before 1.0.2 both had to run at the same level. Tested on Windows 11 with MntWatch running normally and a watcher in an administrator terminal. The reverse uses the same code, but it hasn't been tested by hand.
 
 **What did you test on?**
-Windows 11, WSL 2.7.13, kernel 6.18.33.2, an Alpine 3.24 distro, Node 24 `fs.watch` (recursive) and Python watchdog: single edits, new files and folders, atomic saves, deletes, 3,000- and 20,000-file bursts (every file arrived), Linux-side writes (no feedback loop), `metadata` mounts, symlinks, and killing MntWatch with Task Manager (folder unmounted). Not yet tested: Ubuntu or Debian distros, and kernels older than 6.18 (older ones that list `cache=mmap` instead of `cache=0x…` are refused with a "run wsl --update" message).
+Windows 11, WSL 2.7.13, kernel 6.18.33.2, Alpine 3.24 and Ubuntu 24.04, Node 24 `fs.watch` (recursive) and Python watchdog: single edits, new files and folders, atomic saves, deletes, 3,000- and 20,000-file bursts (every file arrived), Linux-side writes (no feedback loop), `metadata` mounts, symlinks, killing MntWatch in the middle of a burst (folder unmounted), restarting the distro, and deleting and recreating a watched folder. Since 1.0.3 also git (commit, push, pull with rebase, checkout, reset, gc, then `git fsck`), `npm install` with every file compared on disk, SQLite, and appends while Windows touches the same file, each with WSL's normal writes and with cached writes forced on. Not yet tested: WSL 3, and kernels older than 6.18 (older ones that list `cache=mmap` instead of `cache=0x…` are refused with a "run wsl --update" message).
 
 ## Command line
 

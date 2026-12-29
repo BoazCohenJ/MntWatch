@@ -28,6 +28,13 @@ internal sealed class WatchedFolder
     internal Planner Planner;
     internal FileSystemWatcher Watcher;
     internal Timer FlushTimer;
+    internal Timer HeldTimer;
+    /// <summary>A batch is on its way to Linux. The next one waits for its ACK, so changes in a burst are combined.</summary>
+    internal bool Busy;
+    /// <summary>Windows stopped reporting changes for this folder (it was deleted, or its drive went away).</summary>
+    internal volatile bool WatcherLost;
+    /// <summary>The folder can come back, so the supervisor keeps trying to attach it.</summary>
+    internal bool Retry;
     internal readonly object Lock = new();
 
     public WatchedFolder(string windowsPath) => WindowsPath = windowsPath;
@@ -42,8 +49,9 @@ internal sealed class Session : IDisposable
 {
     // Short enough to feel instant, long enough that one editor save (often 2-3 events) becomes one nudge.
     private const int FlushDelayMs = 8;
-    private const int MaxBatch = 4000;
     private const int PollMs = 3000;
+    // How often to look whether Linux is done writing a file whose nudge was held back.
+    private const int HeldMs = 250;
 
     private readonly string _distroSetting;
     private readonly List<WatchedFolder> _folders;
@@ -102,6 +110,10 @@ internal sealed class Session : IDisposable
                     if (_bridge != null) Detach("WSL stopped; waiting for it to run again", FolderState.WaitingForWsl);
                     TryAttach();
                 }
+                else
+                {
+                    CheckFolders(_bridge);
+                }
             }
             catch (Exception ex)
             {
@@ -143,6 +155,7 @@ internal sealed class Session : IDisposable
             return;
         }
         bridge.Acked += OnAck;
+        bridge.Held += OnHeld;
         bridge.NamespacesChanged += n => Say(NamespaceMessage(n, distro, Elevation.IsElevated));
         bridge.Exited += () => _wake.Set();
         _bridge = bridge;
@@ -152,12 +165,39 @@ internal sealed class Session : IDisposable
         Changed?.Invoke();
     }
 
+    /// <summary>Notices folders that were deleted, renamed or unplugged, and attaches them again when they're back.</summary>
+    private void CheckFolders(Bridge bridge)
+    {
+        foreach (var folder in _folders)
+        {
+            if (folder.State == FolderState.Active && (folder.WatcherLost || !Directory.Exists(folder.WindowsPath)))
+            {
+                StopForwarding(folder);
+                bridge.Unmount(folder.LinuxPath);
+                Say($"{folder.WindowsPath} was deleted, renamed or disconnected.");
+                Set(folder, FolderState.Error, FolderNotFound);
+                folder.Retry = true;
+            }
+            if (folder.State == FolderState.Error && folder.Retry && Directory.Exists(folder.WindowsPath)) Attach(folder, bridge);
+        }
+    }
+
+    private const string FolderNotFound = "Folder not found; it goes live again when it's back";
+
     private void Attach(WatchedFolder folder, Bridge bridge)
     {
+        folder.Retry = false;
+        folder.WatcherLost = false;
         string path = Paths.Resolve(folder.WindowsPath);
         if (path == null || !Directory.Exists(path))
         {
-            Set(folder, FolderState.Error, "Folder not found");
+            Set(folder, FolderState.Error, FolderNotFound);
+            folder.Retry = true;
+            return;
+        }
+        if (path.IndexOfAny(new[] { ',', ';' }) >= 0)
+        {
+            Set(folder, FolderState.Error, "WSL can't mount a folder with a comma or semicolon in its path. Rename it, or watch the folder above it");
             return;
         }
         var drive = Drvfs.FindDrive(bridge.DrvfsMounts, path);
@@ -172,22 +212,57 @@ internal sealed class Session : IDisposable
             return;
         }
         string target = Drvfs.ToLinux(drive, path);
-        if (bridge.DrvfsMounts.Any(m => m.MountPoint == target && !m.IsDriveRoot))
+        if (folder.LinuxPath == null)
         {
-            // Left over from a run that was cut off before its helper could clean up.
-            bridge.Unmount(target);
+            // Left over from runs that were cut off before their helper could clean up (versions before 1.0.3 left
+            // one behind when killed while busy); they stack, so undo each.
+            foreach (var _ in bridge.DrvfsMounts.Where(m => m.MountPoint == target && !m.IsDriveRoot)) bridge.Unmount(target);
+        }
+
+        // The watcher starts before the mount, so a change can't slip in between. Its batches wait for Busy.
+        try
+        {
+            StartForwarding(folder, path, target);
+        }
+        catch (Exception ex) when (ex is ArgumentException || ex is IOException || ex is System.ComponentModel.Win32Exception)
+        {
+            StopForwarding(folder);
+            Set(folder, FolderState.Error, FolderNotFound);
+            folder.Retry = true;
+            return;
         }
         string error = bridge.Mount(target, path, Drvfs.OvermountOptions(drive));
         if (error != null)
         {
+            StopForwarding(folder);
             Set(folder, FolderState.Error, "mount failed: " + error);
             return;
         }
+        // No sweep needed here: a fresh mount has nothing cached yet, so nothing on it can be stale.
+        Set(folder, FolderState.Active, $"-> {target}");
+        Say($"Watching {path} -> {target} ({bridge.Distro}). Restart Linux programs that were already running in it.");
+        lock (folder.Lock)
+        {
+            folder.Busy = false;
+            Schedule(folder, FlushDelayMs);
+        }
+    }
 
+    private void StartForwarding(WatchedFolder folder, string path, string target)
+    {
         lock (folder.Lock)
         {
             folder.LinuxPath = target;
             folder.Planner = new Planner(path, target, Stamp);
+            folder.Busy = true;
+            folder.HeldTimer = new Timer(_ =>
+            {
+                lock (folder.Lock)
+                {
+                    folder.Planner?.ReleaseHeld();
+                    Schedule(folder, 0);
+                }
+            }, null, Timeout.Infinite, Timeout.Infinite);
             folder.FlushTimer = new Timer(_ => Flush(folder), null, Timeout.Infinite, Timeout.Infinite);
             var w = new FileSystemWatcher(path)
             {
@@ -202,16 +277,46 @@ internal sealed class Session : IDisposable
             w.Renamed += (_, e) => OnEvent(folder, ChangeKind.Renamed, e.FullPath, e.OldFullPath);
             w.Error += (_, e) =>
             {
-                Say($"{folder.WindowsPath}: Windows dropped change events ({e.GetException()?.Message}); refreshing the whole folder.");
-                lock (folder.Lock) folder.Planner?.LostEvents();
-                folder.FlushTimer?.Change(0, Timeout.Infinite);
+                if (e.GetException() is not InternalBufferOverflowException)
+                {
+                    // The watcher is dead, not just behind; the supervisor takes the folder down and waits for it.
+                    folder.WatcherLost = true;
+                    _wake.Set();
+                    return;
+                }
+                Say($"{folder.WindowsPath}: Windows dropped change events ({e.GetException().Message}); refreshing the whole folder.");
+                lock (folder.Lock)
+                {
+                    folder.Planner?.LostEvents();
+                    Schedule(folder, 0);
+                }
             };
-            w.EnableRaisingEvents = true;
             folder.Watcher = w;
+            w.EnableRaisingEvents = true;
         }
-        // No sweep needed here: a fresh mount has nothing cached yet, so nothing on it can be stale.
-        Set(folder, FolderState.Active, $"-> {target}");
-        Say($"Watching {path} -> {target} ({bridge.Distro}). Restart Linux programs that were already running in it.");
+    }
+
+    private static void StopForwarding(WatchedFolder folder)
+    {
+        FileSystemWatcher watcher;
+        lock (folder.Lock)
+        {
+            watcher = folder.Watcher;
+            folder.Watcher = null;
+            folder.FlushTimer?.Dispose();
+            folder.FlushTimer = null;
+            folder.HeldTimer?.Dispose();
+            folder.HeldTimer = null;
+            folder.Planner = null;
+            folder.Busy = false;
+        }
+        watcher?.Dispose();
+    }
+
+    /// <summary>Call with folder.Lock held.</summary>
+    private static void Schedule(WatchedFolder folder, int delayMs)
+    {
+        if (!folder.Busy && folder.Planner?.Pending > 0) folder.FlushTimer?.Change(delayMs, Timeout.Infinite);
     }
 
     private static FileStamp? Stamp(string windowsPath)
@@ -231,40 +336,44 @@ internal sealed class Session : IDisposable
 
     private void OnEvent(WatchedFolder folder, ChangeKind kind, string path, string oldPath)
     {
-        bool startTimer;
         lock (folder.Lock)
         {
             if (folder.Planner == null) return;
             int before = folder.Planner.Pending;
             folder.Planner.Add(kind, path, oldPath);
-            startTimer = before == 0 && folder.Planner.Pending > 0;
-            if (folder.Planner.Pending >= MaxBatch) startTimer = true;
+            // Only the first change of a batch starts the clock, so a steady stream can't keep putting it off.
+            if (before == 0) Schedule(folder, FlushDelayMs);
         }
-        if (startTimer) folder.FlushTimer?.Change(FlushDelayMs, Timeout.Infinite);
     }
 
     private void Flush(WatchedFolder folder)
     {
-        List<string> paths;
+        var bridge = _bridge;
+        if (bridge == null) return;
+        List<string> paths, gone;
         bool sweep;
         string root;
         lock (folder.Lock)
         {
-            if (folder.Planner == null) return;
+            if (folder.Planner == null || folder.Busy || folder.Planner.Pending == 0) return;
+            folder.Busy = true;
             sweep = folder.Planner.NeedsSweep;
             root = folder.Planner.LinuxRoot;
-            paths = folder.Planner.Take();
+            (paths, gone) = folder.Planner.Take();
         }
-        var bridge = _bridge;
-        if (bridge == null || (paths.Count == 0 && !sweep)) return;
-        long started = Stopwatch.GetTimestamp();
-        long seq = sweep ? bridge.Sweep(root) : bridge.Nudge(paths);
-        lock (_inFlight) _inFlight[seq] = (folder, started);
-        if (sweep && paths.Count > 0)
-        {
-            seq = bridge.Nudge(paths);
-            lock (_inFlight) _inFlight[seq] = (folder, started);
-        }
+        long seq = bridge.NextSeq();
+        lock (_inFlight) _inFlight[seq] = (folder, Stopwatch.GetTimestamp());
+        // A sweep covers every path there is, so what was queued goes with it.
+        if (sweep) bridge.Sweep(root, seq);
+        else bridge.Nudge(root, paths, gone, seq);
+    }
+
+    private void OnHeld(long seq, string linuxPath)
+    {
+        (WatchedFolder folder, long started) entry;
+        lock (_inFlight)
+            if (!_inFlight.TryGetValue(seq, out entry)) return;
+        lock (entry.folder.Lock) entry.folder.Planner?.Hold(linuxPath);
     }
 
     private void OnAck(long seq, int count)
@@ -276,6 +385,12 @@ internal sealed class Session : IDisposable
             _inFlight.Remove(seq);
         }
         int ms = (int)((Stopwatch.GetTimestamp() - entry.started) * 1000 / Stopwatch.Frequency);
+        lock (entry.folder.Lock)
+        {
+            entry.folder.Busy = false;
+            if (entry.folder.Planner?.Held > 0) entry.folder.HeldTimer?.Change(HeldMs, Timeout.Infinite);
+            Schedule(entry.folder, 0);
+        }
         entry.folder.LastLatencyMs = ms;
         Interlocked.Add(ref entry.folder.Nudged, count);
         Nudged?.Invoke(entry.folder, count, ms);
@@ -286,17 +401,7 @@ internal sealed class Session : IDisposable
 
     private void Detach(string message, FolderState state)
     {
-        foreach (var folder in _folders)
-        {
-            lock (folder.Lock)
-            {
-                folder.Watcher?.Dispose();
-                folder.Watcher = null;
-                folder.FlushTimer?.Dispose();
-                folder.FlushTimer = null;
-                folder.Planner = null;
-            }
-        }
+        foreach (var folder in _folders) StopForwarding(folder);
         var bridge = _bridge;
         _bridge = null;
         if (bridge != null)
@@ -307,6 +412,8 @@ internal sealed class Session : IDisposable
                     Say($"{folder.LinuxPath} was still in use; it was detached and goes away once those programs exit.");
             }
             bridge.Dispose();
+            lock (_inFlight) _inFlight.Clear();
+            foreach (var folder in _folders) folder.LinuxPath = null;
             Say("Disconnected from WSL.");
         }
         foreach (var folder in _folders)

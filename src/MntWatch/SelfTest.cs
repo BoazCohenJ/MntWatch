@@ -218,6 +218,8 @@ exit 0
                 File.WriteAllText(Path.Combine(folder, "created.txt"), "new\n");
                 failures += Check(listener.WaitFor(l => l.Contains("created.txt"), 3000), t0, "Windows created created.txt");
 
+                failures += SafetyChecks(distro, folder, wf.LinuxPath);
+
                 listener.Clear();
                 t0 = Stopwatch.GetTimestamp();
                 File.Delete(Path.Combine(folder, "created.txt"));
@@ -241,6 +243,50 @@ exit 0
         Console.WriteLine();
         Console.WriteLine(failures == 0 ? "Self-test passed. The test folder was unmounted and deleted." : $"Self-test failed ({failures}).");
         return failures == 0 ? 0 : 1;
+    }
+
+    /// <summary>
+    /// What MntWatch must never do to files. These broke in 1.0.2: a refresh in the middle of a Linux write could
+    /// empty the file (issue #3), read-only flags set in Windows were undone, and deleted files lingered in Linux.
+    /// </summary>
+    private static int SafetyChecks(string distro, string folder, string linuxDir)
+    {
+        int failures = 0;
+        void Report(bool ok, string what)
+        {
+            Console.WriteLine($"   {(ok ? "PASS" : "FAIL")}  {what}");
+            if (!ok) failures++;
+        }
+
+        // The order that emptied files where WSL caches writes: open, refresh, write, look, close.
+        const int rounds = 20;
+        RunInDistro(distro, $"cd '{linuxDir}' || exit; i=0; while [ $i -lt {rounds} ]; do i=$((i+1)); exec 3> w$i; " +
+                            "chown -h $(stat -c %u:%g w$i) w$i; echo 0123456789 >&3; stat w$i > /dev/null; exec 3>&-; done");
+        int whole = Enumerable.Range(1, rounds).Count(i => new FileInfo(Path.Combine(folder, "w" + i)) is { Exists: true, Length: 11 });
+        Report(whole == rounds, $"Files written from Linux while being refreshed: {whole} of {rounds} complete on disk");
+
+        string flagged = Path.Combine(folder, "readonly.txt");
+        File.WriteAllText(flagged, "x");
+        RunInDistro(distro, $"stat '{linuxDir}/readonly.txt' > /dev/null");
+        File.SetAttributes(flagged, FileAttributes.ReadOnly);
+        Thread.Sleep(700);
+        Report((File.GetAttributes(flagged) & FileAttributes.ReadOnly) != 0, "A read-only flag set in Windows stays set");
+        File.SetAttributes(flagged, FileAttributes.Normal);
+        File.Delete(flagged);
+        Thread.Sleep(700);
+        Report(RunInDistro(distro, $"[ -e '{linuxDir}/readonly.txt' ] && echo there || echo gone") == "gone",
+            "A file deleted in Windows is gone in Linux");
+        return failures;
+    }
+
+    private static string RunInDistro(string distro, string script)
+    {
+        using var p = Bridge.StartScript(distro, "rm -f \"$0\"\n" + script + "\n", out var stdin);
+        p.BeginErrorReadLine();
+        stdin.Close();
+        string output = p.StandardOutput.ReadToEnd().Trim();
+        p.WaitForExit(10000);
+        return output;
     }
 
     private static int Check(long? heardAt, long startedAt, string what)

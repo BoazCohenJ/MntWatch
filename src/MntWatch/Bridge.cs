@@ -19,7 +19,7 @@ internal sealed class Bridge : IDisposable
     // .NET Framework puts a UTF-8 BOM in front of a redirected stdin when the console code page is 65001 (what a
     // WSL terminal gives Windows programs), so the length line is reduced to its digits before it is used.
     internal const string Bootstrap =
-        "read -r n; n=$(printf %s $n|tr -dc 0-9); f=/tmp/mntwatch-helper.$$.sh; dd bs=1 count=$n of=$f 2>/dev/null; exec sh $f";
+        "read -r n; n=$(printf %s $n|tr -dc 0-9); f=$(mktemp); dd bs=1 count=$n of=$f 2>/dev/null; exec sh $f";
 
     private readonly Process _process;
     private readonly StreamWriter _stdin;
@@ -42,6 +42,9 @@ internal sealed class Bridge : IDisposable
 
     /// <summary>Raised on the reader thread for every ACK: sequence number and how many paths were nudged.</summary>
     public event Action<long, int> Acked;
+
+    /// <summary>Raised before the ACK for each file the helper left out because a Linux program is writing it.</summary>
+    public event Action<long, string> Held;
     public event Action Exited;
 
     /// <summary>
@@ -144,6 +147,9 @@ internal sealed class Bridge : IDisposable
                         if (f[1] == "nonsenter") NamespacesChanged?.Invoke(-1);
                         else if (int.TryParse(f[1], out int ns)) NamespacesChanged?.Invoke(ns);
                         break;
+                    case "HELD" when f.Length >= 3:
+                        if (long.TryParse(f[1], out long heldSeq)) Held?.Invoke(heldSeq, f[2]);
+                        break;
                     case "ACK" when f.Length >= 3:
                         if (long.TryParse(f[1], out long seq) && int.TryParse(f[2], out int count)) Acked?.Invoke(seq, count);
                         break;
@@ -185,23 +191,23 @@ internal sealed class Bridge : IDisposable
         return reply != null && reply.EndsWith("\tlazy");
     }
 
-    /// <summary>Queues the paths and flushes them; returns the sequence number the ACK will carry.</summary>
-    public long Nudge(IReadOnlyCollection<string> linuxPaths)
+    /// <summary>A number for the next Nudge or Sweep; its ACK carries the same one.</summary>
+    public long NextSeq() => Interlocked.Increment(ref _seq);
+
+    /// <summary>
+    /// Refreshes paths of one mounted folder. Gone paths no longer exist in Windows; Linux forgets them if it still
+    /// has them cached.
+    /// </summary>
+    public void Nudge(string target, IReadOnlyCollection<string> linuxPaths, IReadOnlyCollection<string> gone, long seq)
     {
-        long seq = Interlocked.Increment(ref _seq);
         var sb = new StringBuilder();
+        foreach (string p in gone) sb.Append("X\t").Append(p).Append('\n');
         foreach (string p in linuxPaths) sb.Append("N\t").Append(p).Append('\n');
-        sb.Append("F\t").Append(seq).Append('\n');
+        sb.Append("F\t").Append(target).Append('\t').Append(seq).Append('\n');
         SendRaw(sb.ToString());
-        return seq;
     }
 
-    public long Sweep(string target)
-    {
-        long seq = Interlocked.Increment(ref _seq);
-        Send($"SWEEP\t{target}\t{seq}");
-        return seq;
-    }
+    public void Sweep(string target, long seq) => Send($"SWEEP\t{target}\t{seq}");
 
     /// <summary>The size Linux currently reports for a path, or -1. Used by the self-test.</summary>
     public long LinuxSize(string linuxPath)

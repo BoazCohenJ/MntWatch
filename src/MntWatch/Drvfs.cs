@@ -34,9 +34,10 @@ internal sealed class DrvfsMount
 }
 
 /// <summary>
-/// Turns a drive's drvfs mount into the overmount MntWatch puts on a watched folder. The only change is the 9p
-/// cache mode: adding the metadata bit (0x2) makes the kernel keep one inode per file, which is what inotify
-/// needs to deliver events at all. Everything else (owner, permissions, case handling) is copied so files look
+/// Turns a drive's drvfs mount into the overmount MntWatch puts on a watched folder. Two things
+/// change: the 9p cache mode gains the metadata bit (0x2), which makes the kernel keep one inode per file (what
+/// inotify needs to deliver events at all), and file data bypasses Linux's page cache (directio), because a nudge
+/// that lands while cached data is still unwritten makes Linux throw that data away. Everything else (owner, permissions, case handling) is copied so files look
 /// exactly as they did before.
 /// </summary>
 internal static class Drvfs
@@ -110,11 +111,18 @@ internal static class Drvfs
     public static int OvermountCache(int? driveCache) => ((driveCache ?? DefaultCache) & ~UnsafeCacheBits) | CacheMetadata;
 
     /// <summary>The -o string passed to mount -t drvfs for a folder of this drive.</summary>
+    /// <remarks>
+    /// directio is needed for safety (issue #3). A nudge makes the kernel refetch a file's size from Windows, even
+    /// when a Linux program has written data that is still only in the page cache. The size then drops back to what
+    /// Windows has (often 0) and the cached data is discarded, leaving an empty file. With directio every write()
+    /// reaches Windows before it returns. Removing the writeback bit instead would break shared writable mmap.
+    /// </remarks>
     public static string OvermountOptions(DrvfsMount drive)
     {
         var parts = new List<string>(drive.Flags);
         parts.AddRange(drive.DrvfsOptions);
         parts.Add("cache=0x" + OvermountCache(drive.Cache).ToString("x", CultureInfo.InvariantCulture));
+        parts.Add("directio");
         return string.Join(",", parts);
     }
 

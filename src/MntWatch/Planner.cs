@@ -53,6 +53,8 @@ internal sealed class Planner
     private readonly Dictionary<string, FileStamp> _sent = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _batch = new(StringComparer.Ordinal);
     private readonly List<string> _order = new();
+    private readonly HashSet<string> _gone = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _held = new(StringComparer.Ordinal);
 
     public Planner(string windowsRoot, string linuxRoot, Func<string, FileStamp?> stamp)
     {
@@ -62,7 +64,23 @@ internal sealed class Planner
         _stamp = stamp;
     }
 
-    public int Pending => _order.Count;
+    public int Pending => _order.Count + _gone.Count + (NeedsSweep ? 1 : 0);
+
+    /// <summary>Files a Linux program is writing. They're left alone until ReleaseHeld queues them again.</summary>
+    public int Held => _held.Count;
+
+    public void Hold(string linuxPath)
+    {
+        _held.Add(linuxPath);
+        if (_batch.Remove(linuxPath)) _order.Remove(linuxPath);
+    }
+
+    public void ReleaseHeld()
+    {
+        foreach (string p in _held)
+            if (_batch.Add(p)) _order.Add(p);
+        _held.Clear();
+    }
 
     /// <summary>Set when Windows lost events (its buffer overflowed); the whole folder needs a sweep.</summary>
     public bool NeedsSweep { get; private set; }
@@ -88,16 +106,16 @@ internal sealed class Planner
                 if (_stamp(windowsPath) is FileStamp created) Remember(windowsPath, created);
                 break;
             case ChangeKind.Deleted:
-                // The parent tells directory watchers to rescan; the path itself drops Linux's cached entry.
+                // The parent tells directory watchers to rescan.
                 Queue(Parent(windowsPath));
-                Queue(windowsPath);
+                Gone(windowsPath);
                 _sent.Remove(windowsPath);
                 break;
             case ChangeKind.Renamed:
                 if (oldWindowsPath != null)
                 {
                     Queue(Parent(oldWindowsPath));
-                    Queue(oldWindowsPath);
+                    Gone(oldWindowsPath);
                     _sent.Remove(oldWindowsPath);
                 }
                 Queue(Parent(windowsPath));
@@ -113,12 +131,13 @@ internal sealed class Planner
         _sent.Clear();
     }
 
-    /// <summary>Returns the queued Linux paths in arrival order and empties the queue.</summary>
-    public List<string> Take()
+    /// <summary>Returns the queued Linux paths in arrival order, and those Windows deleted or renamed away, and empties the queue.</summary>
+    public (List<string> Paths, List<string> Gone) Take()
     {
-        var result = new List<string>(_order);
+        var result = (new List<string>(_order), new List<string>(_gone));
         _order.Clear();
         _batch.Clear();
+        _gone.Clear();
         NeedsSweep = false;
         return result;
     }
@@ -143,10 +162,21 @@ internal sealed class Planner
 
     private void Queue(string windowsPath)
     {
+        string linux = Sendable(windowsPath);
+        if (linux != null && !_held.Contains(linux) && _batch.Add(linux)) _order.Add(linux);
+    }
+
+    private void Gone(string windowsPath)
+    {
+        string linux = Sendable(windowsPath);
+        if (linux != null) _gone.Add(linux);
+    }
+
+    // The helper reads one command per line, tab separated; such names can't be sent (and are very rare).
+    private string Sendable(string windowsPath)
+    {
         string linux = ToLinux(windowsPath);
-        // The helper reads one command per line, tab separated; such names can't be sent (and are very rare).
-        if (linux == null || linux.IndexOfAny(new[] { '\n', '\r', '\t' }) >= 0) return;
-        if (_batch.Add(linux)) _order.Add(linux);
+        return linux == null || linux.IndexOfAny(new[] { '\n', '\r', '\t' }) >= 0 ? null : linux;
     }
 
     private void Remember(string windowsPath, FileStamp stamp)
