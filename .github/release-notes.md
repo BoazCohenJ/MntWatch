@@ -1,16 +1,15 @@
-**Please update: earlier versions could damage files in a watched folder.**
+**Please update: with earlier versions, git in WSL could commit old content.**
 
-Fixed in 1.0.3:
+Fixed in 1.0.4:
 
-- Files written from Linux could end up empty on WSL setups that cache writes, for example git's `ORIG_HEAD` ([#3](https://github.com/BoazCohenJ/MntWatch/issues/3)). A line appended to a file that a Linux program keeps open could also be lost, though rarely.
-- Read-only flags set or cleared in Windows were undone, and so were `chmod` changes made outside the watched mount on drives with `metadata`.
-- Files deleted in Windows kept existing for Linux, and folders renamed in Windows couldn't be opened under their new name.
-- Killing MntWatch during a burst of changes left the folder mounted.
-- A watched folder that was deleted and created again stopped updating. It now goes live again by itself.
+- After you edited a file over 32 KB in Windows, Linux programs that memory-map files kept getting the old content, or zeros where the file had grown. Git does this, so in WSL it could say there was nothing to commit, or stage the old content. Files on disk were never wrong.
+- In repos with many branches, a branch fetched or made in Windows could stay invisible to git in WSL until MntWatch was paused ([#3](https://github.com/BoazCohenJ/MntWatch/issues/3)).
 
-Also: MntWatch starts about 90% fewer processes in an idle distro, and the self-test checks that files stay intact.
+The self-test now checks this too.
 
-After updating, run `git status` and `git fsck` in repos you had in a watched folder, and look for files that are unexpectedly empty.
+To check a repo you had in a watched folder: update, open a new shell and run `rm .git/index && git reset` in it, then `git status` lists anything git had missed. This doesn't touch your files, it only unstages what you had staged. `git status` alone and `git fsck` don't show it.
+
+If you come from 1.0.2 or older, 1.0.3 also fixed files being emptied, see [its notes](https://github.com/BoazCohenJ/MntWatch/releases/tag/v1.0.3).
 
 ---
 

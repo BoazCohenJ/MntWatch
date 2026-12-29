@@ -33,6 +33,14 @@ NS="$D/ns"
 : > "$NS"
 : > "$D/n"
 : > "$D/x"
+: > "$D/p"
+# MntWatch fills in the program for each processor.
+case $(uname -m) in
+  x86_64) PAGEDROP=@x86_64@ ;;
+  aarch64) PAGEDROP=@aarch64@ ;;
+  *) PAGEDROP="" ;;
+esac
+[ -z "$PAGEDROP" ] || { printf %s "$PAGEDROP" | base64 -d > "$D/pagedrop" && chmod 700 "$D/pagedrop"; } 2>/dev/null
 SELF_NS=$(stat -L -c %i /proc/self/ns/mnt 2>/dev/null)
 if command -v nsenter >/dev/null 2>&1; then NSENTER=nsenter
 elif busybox --list 2>/dev/null | grep -qx nsenter; then NSENTER="busybox nsenter"
@@ -64,6 +72,18 @@ done'
 # After a nudge the next lookup fetches the new size. Doing that lookup right away keeps the moment short in which a
 # program that just opened the file for appending could have its idea of the size replaced by an older one.
 SETTLE='tr "\n" "\0" | xargs -0 -r stat -c "" > /dev/null 2>&1'
+
+# Programs that map a file (git does, for files over 32 KB) read it through Linux's page cache, and 9p never drops
+# those pages by itself while the folder is mounted with inode caching: git add would store what the file held
+# before the edit in Windows. So after the new size is in, pagedrop (a tiny program, source in pagedrop/pagedrop.c)
+# drops them. It can't drop what a program has mapped at that moment; it prints those paths, and they are kept in
+# $D/p and tried again on every SCAN. Without it, dropping the clean caches of the whole VM comes closest.
+if [ -x "$D/pagedrop" ] && "$D/pagedrop" < /dev/null 2>/dev/null; then
+  # Through /proc, because another namespace may have a different /run.
+  DROP="exec /proc/$$/root$D/pagedrop"
+else
+  DROP='echo 3 > /proc/sys/vm/drop_caches'
+fi
 
 # $GONE <target> <remount options>: reads paths that no longer exist in Windows. If Linux still has one cached, it
 # would keep showing a deleted file, and a renamed folder would stay broken under its new name, because the kernel
@@ -182,6 +202,19 @@ hold() {
   : > "$D/h"
 }
 
+# Drops the cached pages of the files listed in $1, and remembers the ones that are mapped for the next SCAN.
+drop_pages() {
+  { sh -c "$DROP" < "$1"; in_ns "$1" sh -c "$DROP"; cat "$D/p"; } 2>/dev/null | sort -u > "$D/p.new"
+  mv "$D/p.new" "$D/p"
+}
+
+retry_pages() {
+  [ -s "$D/p" ] || return 0
+  mv "$D/p" "$D/p.old"
+  : > "$D/p"
+  drop_pages "$D/p.old"
+}
+
 flush() {
   lookup "$1"
   n=0
@@ -208,6 +241,7 @@ flush() {
     fi
     sh -c "$SETTLE" < "$D/n"
     in_ns "$D/n" sh -c "$SETTLE"
+    drop_pages "$D/n"
   fi
   : > "$D/n"
   : > "$D/x"
@@ -277,7 +311,7 @@ while IFS= read -r line; do
     UMOUNT) do_umount "$rest" ;;
     SWEEP) sweep "${rest%%"$T"*}" "${rest#*"$T"}" ;;
     STAT) say "STAT${T}$(stat -c %s "$rest" 2>/dev/null || echo -1)" ;;
-    SCAN) scan ;;
+    SCAN) retry_pages; scan ;;
   esac
 done
 cleanup

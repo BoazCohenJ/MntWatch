@@ -18,6 +18,12 @@ jobs:
       - name: Test
         run: dotnet test tests/MntWatch.Tests -c Release
 
+      - name: Check that pagedrop matches its source
+        shell: pwsh
+        run: |
+          pip install uv==0.12.17
+          ./src/MntWatch/pagedrop/build.ps1 -Check
+
       - name: Build
         run: dotnet build src/MntWatch -c Release
 

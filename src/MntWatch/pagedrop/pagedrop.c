@@ -1,0 +1,168 @@
+// pagedrop: makes Linux forget what it cached of files that were changed from Windows.
+//
+// Programs that map a file (git does, above 32 KB) read it through Linux's page cache, and in a folder MntWatch
+// mounted, 9p keeps those pages for as long as it knows the file. Nothing in a shell can drop them properly:
+//
+//   1. posix_fadvise(DONTNEED) drops the pages, but the kernel also remembers where the file ended when it first
+//      saw it (netfs zero_point) and fills everything mapped past that point with zeros, without asking Windows.
+//   2. That mark only moves when a page behind it is dropped. So this loads the end of the file once, and drops
+//      it again. Only the last 64 KB at most is read, however big the file is.
+//
+// Reads paths from stdin (a file, because a long list is shared by several processes), one per line. Prints those that still have cached pages, because a program has them
+// mapped right now; the helper tries these again later. It only ever opens files for reading.
+//
+// With a path as argument it prints that file instead, read through a mapping like git does. The self-test uses that.
+//
+// No libc, so it runs on every distro. Built by build.ps1; CI checks that the committed binaries match this source.
+
+typedef unsigned long u64;
+typedef unsigned int u32;
+
+#if defined(__x86_64__)
+enum { WRITE = 1, CLOSE = 3, MMAP = 9, MUNMAP = 11, PREAD = 17, MADVISE = 28, NANOSLEEP = 35, CLONE = 56, EXIT = 60, WAIT4 = 61,
+       FADVISE = 221, OPENAT = 257, STATX = 332, CACHESTAT = 451 };
+static long sys(long n, long a, long b, long c, long d, long e, long f) {
+  register long r10 __asm__("r10") = d;
+  register long r8 __asm__("r8") = e;
+  register long r9 __asm__("r9") = f;
+  __asm__ volatile("syscall" : "+a"(n) : "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
+  return n;
+}
+// The kernel enters with a 16-byte aligned stack; a function expects it 8 bytes off.
+__asm__(".globl _start\n_start:\n xor %ebp,%ebp\n mov %rsp,%rdi\n call run\n hlt\n");
+#define O_NOFOLLOW 0400000
+#elif defined(__aarch64__)
+enum { OPENAT = 56, CLOSE = 57, WRITE = 64, PREAD = 67, EXIT = 93, NANOSLEEP = 101, MUNMAP = 215, CLONE = 220, MMAP = 222,
+       FADVISE = 223, MADVISE = 233, WAIT4 = 260, STATX = 291, CACHESTAT = 451 };
+static long sys(long n, long a, long b, long c, long d, long e, long f) {
+  register long x8 __asm__("x8") = n;
+  register long x0 __asm__("x0") = a;
+  register long x1 __asm__("x1") = b;
+  register long x2 __asm__("x2") = c;
+  register long x3 __asm__("x3") = d;
+  register long x4 __asm__("x4") = e;
+  register long x5 __asm__("x5") = f;
+  __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory", "cc");
+  return x0;
+}
+__asm__(".globl _start\n_start:\n mov x29,#0\n mov x0,sp\n bl run\n");
+#define O_NOFOLLOW 0100000
+#endif
+
+#define O_NONBLOCK 04000
+#define O_CLOEXEC 02000000
+#define AT_FDCWD (-100)
+#define DONTNEED 4
+#define MADV_POPULATE_READ 22
+#define TAIL 0x10000UL
+
+// The parts of struct statx that are used; the kernel fills 256 bytes.
+struct statx {
+  u32 mask, blksize;
+  u64 attributes;
+  u32 nlink, uid, gid;
+  unsigned short mode, pad;
+  u64 ino, size;
+  u64 rest[26];
+};
+
+static char in[65536], path[4100];
+
+static int regular(const char *p, int fd, u64 *size) {
+  static struct statx st;
+  // AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW, STATX_TYPE | STATX_SIZE
+  if (sys(STATX, fd, (long)p, 0x1100, 0x201, (long)&st, 0) != 0) return 0;
+  *size = st.size;
+  return (st.mode & 0170000) == 0100000 && st.size > 0;
+}
+
+static void load_end(int fd, u64 size) {
+  u64 from = (size - 1) & ~(TAIL - 1);
+  long m = sys(MMAP, 0, size - from, 1 /* PROT_READ */, 2 /* MAP_PRIVATE */, fd, from);
+  if (m < 0 && m > -4096) return;
+  // Unlike touching the memory, this returns an error when the file has shrunk in the meantime.
+  sys(MADVISE, m, size - from, MADV_POPULATE_READ, 0, 0, 0);
+  sys(MUNMAP, m, size - from, 0, 0, 0, 0);
+}
+
+// Returns 1 when pages are left.
+static int drop(const char *p) {
+  u64 size, all[2] = {0, 0}, cached[5];
+  if (!regular(p, AT_FDCWD, &size)) return 0;
+  long fd = sys(OPENAT, AT_FDCWD, (long)p, O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0, 0, 0);
+  if (fd < 0) return 0;
+  int left = 0;
+  for (int i = 0; i < 4; i++) {
+    if (!regular("", fd, &size)) break;
+    sys(FADVISE, fd, 0, 0, DONTNEED, 0, 0);
+    load_end(fd, size);
+    sys(FADVISE, fd, 0, 0, DONTNEED, 0, 0);
+    cached[0] = 0;
+    // Kernels before 6.5 can't tell; then one round has to do.
+    if (sys(CACHESTAT, fd, (long)all, (long)cached, 0, 0, 0) != 0) cached[0] = 0;
+    left = cached[0] != 0;
+    if (!left) break;
+    long wait[2] = {0, 2000000};
+    sys(NANOSLEEP, (long)wait, 0, 0, 0, 0, 0);
+  }
+  sys(CLOSE, fd, 0, 0, 0, 0, 0);
+  return left;
+}
+
+static int show(const char *p) {
+  u64 size;
+  long fd = sys(OPENAT, AT_FDCWD, (long)p, O_CLOEXEC, 0, 0, 0);
+  if (fd < 0 || !regular("", fd, &size)) return 1;
+  long m = sys(MMAP, 0, size, 1, 2, fd, 0);
+  if (m < 0 && m > -4096) return 1;
+  for (u64 done = 0; done < size;) {
+    long n = sys(WRITE, 1, m + done, size - done, 0, 0, 0);
+    if (n <= 0) return 1;
+    done += n;
+  }
+  return 0;
+}
+
+// Handles every line whose number is `mine` modulo `workers`.
+static void work(long mine, long workers) {
+  long n, len = 0, line = 0;
+  for (u64 at = 0; (n = sys(PREAD, 0, (long)in, sizeof in, at, 0, 0)) > 0; at += n) {
+    for (long i = 0; i < n; i++) {
+      if (in[i] != '\n') {
+        if (len < 4097) path[len] = in[i];
+        len++;
+        continue;
+      }
+      if (line++ % workers == mine && len > 0 && len < 4096) {
+        path[len] = 0;
+        if (drop(path)) {
+          path[len] = '\n';
+          sys(WRITE, 1, (long)path, len + 1, 0, 0, 0);
+        }
+      }
+      len = 0;
+    }
+  }
+}
+
+// sp points at what the kernel left on the stack: argc, then argv.
+__attribute__((used)) void run(long *sp) {
+  if (sp[0] > 1) sys(EXIT, show((const char *)sp[2]), 0, 0, 0, 0, 0);
+  // Most of the time goes into waiting for Windows, so long lists go faster with several processes.
+  long workers = 1, mine = 0;
+  if (sys(PREAD, 0, (long)in, 1, 4096, 0, 0) == 1) {
+    workers = 4;
+    for (long i = 1; i < workers; i++) {
+      long child = sys(CLONE, 17 /* SIGCHLD: a plain fork */, 0, 0, 0, 0, 0);
+      if (child == 0) {
+        mine = i;
+        break;
+      }
+      if (child < 0) work(i, workers);
+    }
+  }
+  work(mine, workers);
+  if (mine == 0 && workers > 1)
+    while (sys(WAIT4, -1, 0, 0, 0, 0, 0) > 0) {}
+  sys(EXIT, 0, 0, 0, 0, 0, 0);
+}

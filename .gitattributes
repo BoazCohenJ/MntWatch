@@ -2,3 +2,5 @@
 *.sh text eol=lf
 *.ico binary
 *.png binary
+pagedrop.x86_64 binary
+pagedrop.aarch64 binary

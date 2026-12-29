@@ -65,7 +65,22 @@ internal sealed class Bridge : IDisposable
         using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("MntWatch.helper.sh");
         using var reader = new StreamReader(stream, Encoding.UTF8);
         // A CRLF checkout would break sh; the script must reach Linux with LF line endings.
-        return reader.ReadToEnd().Replace("\r\n", "\n");
+        string script = reader.ReadToEnd().Replace("\r\n", "\n");
+        foreach (string cpu in Processors)
+            script = script.Replace("@" + cpu + "@", Convert.ToBase64String(PageDrop(cpu)));
+        return script;
+    }
+
+    /// <summary>The processors WSL runs on, as uname -m names them.</summary>
+    internal static readonly string[] Processors = { "x86_64", "aarch64" };
+
+    /// <summary>The small Linux program from pagedrop/pagedrop.c, built for one processor.</summary>
+    internal static byte[] PageDrop(string cpu)
+    {
+        using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("MntWatch.pagedrop." + cpu);
+        var copy = new MemoryStream();
+        stream.CopyTo(copy);
+        return copy.ToArray();
     }
 
     /// <summary>

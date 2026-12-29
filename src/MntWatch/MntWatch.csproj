@@ -13,7 +13,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <PlatformTarget>AnyCPU</PlatformTarget>
     <Prefer32Bit>false</Prefer32Bit>
-    <Version>1.0.3</Version>
+    <Version>1.0.4</Version>
     <Product>MntWatch</Product>
     <Description>Makes Linux file watchers in WSL 2 see changes to Windows folders under /mnt/c, so hot reload works again.</Description>
     <Copyright>Copyright (c) 2026 BoazCohenJ</Copyright>
@@ -25,6 +25,8 @@
   <ItemGroup>
     <EmbeddedResource Include="app.ico" LogicalName="MntWatch.app.ico" />
     <EmbeddedResource Include="helper.sh" LogicalName="MntWatch.helper.sh" />
+    <EmbeddedResource Include="pagedrop\pagedrop.x86_64" LogicalName="MntWatch.pagedrop.x86_64" />
+    <EmbeddedResource Include="pagedrop\pagedrop.aarch64" LogicalName="MntWatch.pagedrop.aarch64" />
   </ItemGroup>
 
   <ItemGroup>

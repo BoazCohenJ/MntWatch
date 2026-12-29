@@ -117,6 +117,26 @@ public class LiveTests : IDisposable
         Assert.True(Until(() => Run($"cd '{linux}'; [ -e gone ] || [ -e before ] || cat after/inner") == "inside", 5));
     }
 
+    // git maps files above 32 KB. Linux kept the old pages of those (or zeros past the old end), so git add stored
+    // what the file held before the edit in Windows, and new branches in a big packed-refs didn't exist.
+    [Theory]
+    [InlineData(100_000, false)]
+    [InlineData(150_000, false)]
+    [InlineData(40_000, false)]
+    [InlineData(100_000, true)]
+    [InlineData(150_000, true)]
+    public void MappedFilesShowWhatWindowsWrote(int newLength, bool replaced)
+    {
+        if (_distro == null) return;
+        File.WriteAllText(Win("big file"), new string('a', 100_000));
+        using var session = Watch(out string linux);
+        Assert.Equal("100000 a", SelfTest.MappedInDistro(_distro, linux + "/big file"));
+        File.WriteAllText(Win(replaced ? "new" : "big file"), new string('b', newLength));
+        if (replaced) File.Replace(Win("new"), Win("big file"), null);
+        Thread.Sleep(500);
+        Assert.Equal(newLength + " b", SelfTest.MappedInDistro(_distro, linux + "/big file"));
+    }
+
     [Fact]
     public void FilesLinuxIsWritingAreNudgedOnlyOnceClosed()
     {

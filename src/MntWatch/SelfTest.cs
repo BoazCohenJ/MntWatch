@@ -276,8 +276,27 @@ exit 0
         Thread.Sleep(700);
         Report(RunInDistro(distro, $"[ -e '{linuxDir}/readonly.txt' ] && echo there || echo gone") == "gone",
             "A file deleted in Windows is gone in Linux");
+
+        // git maps files above 32 KB, and up to 1.0.3 it kept getting what they held before the edit in Windows.
+        string big = Path.Combine(folder, "mapped.txt");
+        File.WriteAllText(big, new string('a', 100_000));
+        Thread.Sleep(300);
+        string before = MappedInDistro(distro, linuxDir + "/mapped.txt");
+        File.WriteAllText(big, new string('b', 150_000));
+        Thread.Sleep(700);
+        string after = MappedInDistro(distro, linuxDir + "/mapped.txt");
+        Report(before == "100000 a" && after == "150000 b", "A mapped file (how git reads big ones) shows the Windows edit" +
+            (before == "100000 a" && after == "150000 b" ? "" : $": {before} -> {after}"));
         return failures;
     }
+
+    /// <summary>Reads a file through a memory mapping in Linux. Returns its length and the different characters in it.</summary>
+    internal static string MappedInDistro(string distro, string linuxPath) =>
+        RunInDistro(distro, "d=$(mktemp -d) || exit\n" +
+            "case $(uname -m) in " + string.Join(" ", Bridge.Processors.Select(cpu =>
+                $"{cpu}) echo {Convert.ToBase64String(Bridge.PageDrop(cpu))} ;;")) + " esac | base64 -d > $d/m\n" +
+            $"chmod 700 $d/m; $d/m '{linuxPath}' > $d/o\n" +
+            "echo $(wc -c < $d/o) $(fold -w 1 < $d/o | sort -u | tr -d '\\n' | tr '\\0' 0)\nrm -r \"$d\"");
 
     private static string RunInDistro(string distro, string script)
     {
